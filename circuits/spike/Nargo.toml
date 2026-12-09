@@ -1,0 +1,7 @@
+[package]
+name = "spike"
+type = "bin"
+authors = ["AgentJury"]
+compiler_version = ">=1.0.0"
+
+[dependencies]

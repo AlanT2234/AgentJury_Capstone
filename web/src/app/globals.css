@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-navy: #0f1b2d;
+  --color-panel: #17283f;
+  --color-paper: #f4f1ea;
+  --color-ink: #14213d;
+  --color-teal: #2ec4b6;
+  --color-teal-dark: #0e746b;
+  --color-amber: #f2a541;
+  --color-amber-dark: #8a4f06;
+
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-heading: var(--font-space-grotesk), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  --bg-navy: #0f1b2d;
+  --bg-panel: #17283f;
+  --bg-paper: #f4f1ea;
+  --text-ink: #14213d;
+  --accent-teal: #2ec4b6;
+  --accent-amber: #f2a541;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background-color: var(--bg-navy);
+  color: #f8fafc;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-heading {
+  font-family: var(--font-heading);
+}
+
+/* Accessible focus ring across dark & light surfaces */
+:focus-visible {
+  outline: 2px solid #2ec4b6;
+  outline-offset: 2px;
+}
+
+/* Respect prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
