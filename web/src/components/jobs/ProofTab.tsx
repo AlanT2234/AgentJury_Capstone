@@ -191,11 +191,13 @@ export function ProofTab({
         {job.status === "Disputed" && (
           <div className="mt-5 rounded-xl border border-teal-300 bg-teal-50/70 p-4">
             <h3 className="font-heading text-sm font-bold text-ink">
-              Submit Mock ZK Proof (Client)
+              Submit Lane A ZK Proof (Client)
             </h3>
             <p className="mt-1 text-xs text-slate-700">
-              Choose whether the simulated private test set passes or fails the {thresholdPct}%
-              threshold, or simulate the proof window expiring.
+              Choose the holdout verification outcome against the {thresholdPct}% threshold (uses{" "}
+              <code className="font-mono">circuits/accuracy</code> UltraHonk artifacts via{" "}
+              <code className="font-mono">/api/prove</code> when available), or simulate the proof
+              window expiring.
             </p>
 
             <div className="mt-3 flex flex-wrap items-center gap-3">

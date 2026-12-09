@@ -665,4 +665,29 @@ fn test_solana_escrow_happy_lane_a_and_lane_b_appeal() {
     let mut cfg_data: &[u8] = &cfg_acc.data;
     let cfg_state = solana::state::EscrowConfig::try_deserialize(&mut cfg_data).unwrap();
     assert_eq!(cfg_state.total_open_locked, 0);
+
+    // 4. Owner governance: update windows cleanly
+    send_ix(
+        &mut svm,
+        &owner,
+        &[&owner],
+        Instruction::new_with_bytes(
+            program_id,
+            &solana::instruction::UpdateConfig {
+                arbiter: None,
+                jurors: None,
+                windows: Some([1800, 1800, 3600, 7200]),
+            }
+            .data(),
+            solana::accounts::UpdateConfig {
+                owner: owner.pubkey(),
+                config: config_pda,
+            }
+            .to_account_metas(None),
+        ),
+    );
+    let cfg_acc2 = svm.get_account(&config_pda).unwrap();
+    let mut cfg_data2: &[u8] = &cfg_acc2.data;
+    let cfg_state2 = solana::state::EscrowConfig::try_deserialize(&mut cfg_data2).unwrap();
+    assert_eq!(cfg_state2.commit_window, 1800);
 }

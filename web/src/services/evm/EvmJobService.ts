@@ -26,8 +26,10 @@ import type {
 import type { EvmWalletSigner } from "@/services/evm/evmRuntime";
 import {
   fetchJobMetadata,
+  generateProofApi,
   hydrateJobWithMetadata,
   saveJobMetadata,
+  triggerJuryApi,
 } from "@/lib/evidenceClient";
 import { isValidAppealReason } from "@/lib/juryEvaluator";
 
@@ -60,6 +62,7 @@ export const arcLocalChain: Chain = defineChain({
 const JURY_ESCROW_ABI = parseAbi([
   "function nextJobId() view returns (uint256)",
   "function usdc() view returns (address)",
+  "function arbiter() view returns (address)",
   "function getJob(uint256 jobId) view returns ((address client, address provider, uint256 amount, bytes32 specHash, uint64 deliverBy, uint64 reviewWindow, uint64 deliveredAt, uint64 proofWindow, bytes32 deliverableHash, bytes32 labelsCommitment, bytes32 predictionsCommitment, uint16 thresholdBps, uint8 lane, uint8 status, uint8 round, bytes32 evidenceRoot, uint8 ruling, bool hasRuling, uint64 roundFinalizedAt, uint256 appealBondAmount, address appealBondPayer, uint8 appealBaselineRuling))",
   "function getRoundState(uint256 jobId, uint8 round) view returns ((uint64 commitDeadline, uint64 revealDeadline, uint8 commitCount, uint8 revealCount, uint8[3] votes))",
   "function createJob(address provider, uint256 amount, bytes32 specHash, uint64 deliverBy, uint64 reviewWindow, uint64 proofWindow, uint8 lane, bytes32 labelsCommitment, uint16 thresholdBps) returns (uint256)",
@@ -213,12 +216,17 @@ export class EvmJobService implements JobService {
     const id = this.parseJobId(jobId);
     const pub = this.getPublicClient();
     try {
-      const raw = await pub.readContract({
-        address: escrow,
-        abi: JURY_ESCROW_ABI,
-        functionName: "getJob",
-        args: [id],
-      });
+      const [raw, arbiterAddr] = await Promise.all([
+        pub.readContract({
+          address: escrow,
+          abi: JURY_ESCROW_ABI,
+          functionName: "getJob",
+          args: [id],
+        }),
+        pub
+          .readContract({ address: escrow, abi: JURY_ESCROW_ABI, functionName: "arbiter" })
+          .catch(() => "Arc Arbiter"),
+      ]);
       const lane: Lane = raw.lane === 0 ? "A_OBJECTIVE" : "B_SUBJECTIVE";
       const status = mapStatus(raw.status);
       const round = Number(raw.round) as 0 | 1 | 2 | 3;
@@ -248,7 +256,7 @@ export class EvmJobService implements JobService {
           kind: "human",
           address: raw.provider,
         },
-        arbiterAddress: "Arc Arbiter",
+        arbiterAddress: String(arbiterAddr),
         arbiterName: "Configured Arc Arbiter",
         amount: raw.amount,
         clauses: [
@@ -465,18 +473,43 @@ export class EvmJobService implements JobService {
   async submitProof(jobId: string, input: SubmitProofInput): Promise<Job> {
     const job = await this.getJob(jobId);
     if (!job) throw new Error("Job not found on Arc.");
+    const proved = input.proofHex
+      ? null
+      : await generateProofApi({ passed: input.passed, thresholdBps: job.thresholdBps });
+
+    const matchesNoirCommitments =
+      proved?.mode === "noir-ultrahonk" &&
+      job.labelsCommitment?.toLowerCase() === proved.labelsCommitment.toLowerCase() &&
+      (input.predictionsCommitment || job.predictionsCommitment)?.toLowerCase() ===
+        proved.predictionsCommitment.toLowerCase();
+
     const thresholdHex = `0x${(job.thresholdBps ?? 9000).toString(16).padStart(64, "0")}` as Hex;
     const passedHex = `0x${(input.passed ? 1 : 0).toString(16).padStart(64, "0")}` as Hex;
-    return this.sendWrite(jobId, "submitCheckProof", [
+
+    const proofHex = (matchesNoirCommitments && proved ? proved.proofHex : input.proofHex || "0x01") as Hex;
+    const publicInputs = (
+      matchesNoirCommitments && proved
+        ? proved.publicInputs
+        : input.publicInputs || [
+            toBytes32Hex(job.labelsCommitment),
+            toBytes32Hex(input.predictionsCommitment || job.predictionsCommitment),
+            thresholdHex,
+            passedHex,
+          ]
+    ) as Hex[];
+
+    const updated = await this.sendWrite(jobId, "submitCheckProof", [
       this.parseJobId(jobId),
-      "0x01",
-      [
-        toBytes32Hex(job.labelsCommitment),
-        toBytes32Hex(input.predictionsCommitment || job.predictionsCommitment),
-        thresholdHex,
-        passedHex,
-      ],
+      proofHex,
+      publicInputs,
     ]);
+    await saveJobMetadata(this.metaKey(jobId), {
+      proofResult: input.passed ? "Passed" : "Failed",
+      rulingReason: matchesNoirCommitments
+        ? `Verified Noir UltraHonk proof (${input.passed ? "Passed" : "Failed"}).`
+        : `Commitment proof check (${input.passed ? "Passed" : "Failed"}).`,
+    });
+    return (await this.getJob(jobId)) ?? updated;
   }
 
   async autoRelease(jobId: string): Promise<Job> {
@@ -487,16 +520,31 @@ export class EvmJobService implements JobService {
     return this.autoRelease(jobId);
   }
 
-  async runJuryCommit(): Promise<Job> {
-    throw new Error("commitVote is executed by the orchestrator CLI with juror keys.");
+  private async runJuryStep(
+    jobId: string,
+    action: "commit" | "reveal" | "run"
+  ): Promise<Job> {
+    await triggerJuryApi({
+      jobId,
+      cluster: `arc-${this.chain.id === 31337 ? "local" : "testnet"}`,
+      action,
+      metaKey: this.metaKey(jobId),
+    });
+    const updated = await this.getJob(jobId);
+    if (!updated) throw new Error("Job not found after jury execution.");
+    return updated;
   }
 
-  async runJuryReveal(): Promise<Job> {
-    throw new Error("revealVote is executed by the orchestrator CLI with juror keys.");
+  async runJuryCommit(jobId: string): Promise<Job> {
+    return this.runJuryStep(jobId, "commit");
   }
 
-  async runJury(): Promise<Job> {
-    throw new Error("run-jury is executed by the orchestrator CLI against Arc RPC.");
+  async runJuryReveal(jobId: string): Promise<Job> {
+    return this.runJuryStep(jobId, "reveal");
+  }
+
+  async runJury(jobId: string): Promise<Job> {
+    return this.runJuryStep(jobId, "run");
   }
 
   async finalizeRound(jobId: string): Promise<Job> {
@@ -535,12 +583,28 @@ export class EvmJobService implements JobService {
     return (await this.getJob(jobId)) ?? updated;
   }
 
-  async getAudit(): Promise<AuditEvent[]> {
-    return [];
+  async getAudit(jobId: string): Promise<AuditEvent[]> {
+    if (!/^(arc-)?\d+$/.test(jobId)) return [];
+    const meta = await fetchJobMetadata(this.metaKey(jobId));
+    return (meta?.extraEvents ?? []).sort((a, b) => a.timestamp - b.timestamp);
   }
 
-  subscribe(): () => void {
-    return () => {};
+  subscribe(jobId: string, cb: (job: Job, events: AuditEvent[]) => void): () => void {
+    if (typeof window === "undefined" || !/^(arc-)?\d+$/.test(jobId)) {
+      return () => {};
+    }
+    let lastSig = "";
+    const timer = window.setInterval(() => {
+      void Promise.all([this.getJob(jobId), this.getAudit(jobId)]).then(([j, evs]) => {
+        if (!j) return;
+        const sig = `${j.status}:${j.round}:${j.ruling ?? ""}:${evs.length}`;
+        if (lastSig && sig !== lastSig) {
+          cb(j, evs);
+        }
+        lastSig = sig;
+      });
+    }, 6_000);
+    return () => window.clearInterval(timer);
   }
 
   async resetDemoData(): Promise<void> {

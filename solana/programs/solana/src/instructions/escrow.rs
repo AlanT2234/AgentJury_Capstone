@@ -39,6 +39,34 @@ pub fn handle_initialize_config(
     Ok(())
 }
 
+pub fn handle_update_config(
+    ctx: Context<UpdateConfig>,
+    arbiter: Option<Pubkey>,
+    jurors: Option<[Pubkey; 5]>,
+    windows: Option<[i64; 4]>,
+) -> Result<()> {
+    let cfg = ctx.accounts.config.as_mut();
+    if let Some(new_arbiter) = arbiter {
+        require!(new_arbiter != Pubkey::default(), EscrowError::InvalidAddress);
+        cfg.arbiter = new_arbiter;
+    }
+    if let Some(new_jurors) = jurors {
+        validate_jurors(&new_jurors)?;
+        cfg.jurors = new_jurors;
+    }
+    if let Some([commit_w, reveal_w, appeal_w, arbiter_w]) = windows {
+        require!(
+            commit_w > 0 && reveal_w > 0 && appeal_w > 0 && arbiter_w > 0,
+            EscrowError::InvalidWindow
+        );
+        cfg.commit_window = commit_w;
+        cfg.reveal_window = reveal_w;
+        cfg.appeal_window = appeal_w;
+        cfg.arbiter_window = arbiter_w;
+    }
+    Ok(())
+}
+
 pub fn handle_create_job(
     ctx: Context<CreateJob>,
     provider: Pubkey,
@@ -856,6 +884,18 @@ pub struct InitializeConfig<'info> {
     )]
     pub config: Account<'info, EscrowConfig>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct UpdateConfig<'info> {
+    pub owner: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [CONFIG_SEED],
+        bump = config.bump,
+        has_one = owner @ EscrowError::Unauthorized,
+    )]
+    pub config: Box<Account<'info, EscrowConfig>>,
 }
 
 #[derive(Accounts)]

@@ -16,8 +16,10 @@ import { deterministicHex } from "@/lib/format";
 import {
   fetchJobMetadata,
   fetchJobMetadataPrefix,
+  generateProofApi,
   hydrateJobWithMetadata,
   saveJobMetadata,
+  triggerJuryApi,
 } from "@/lib/evidenceClient";
 import { isValidAppealReason } from "@/lib/juryEvaluator";
 import { decodeSolanaJobAccount } from "@/lib/solanaCodec";
@@ -155,7 +157,11 @@ export class SolanaJobService implements JobService {
     return BigInt(clean);
   }
 
-  private async readNextJobIdAndMint(): Promise<{ nextJobId: bigint; usdcMint: PublicKey }> {
+  private async readNextJobIdAndMint(): Promise<{
+    nextJobId: bigint;
+    usdcMint: PublicKey;
+    arbiter: PublicKey;
+  }> {
     const progInfo = await this.connection.getAccountInfo(this.programId);
     if (!progInfo) {
       throw new Error(
@@ -173,8 +179,9 @@ export class SolanaJobService implements JobService {
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     // EscrowConfig layout: 8 disc + 32 owner + 32 usdc_mint + 32 arbiter + 160 jurors + 8 next_job_id
     const usdcMint = new PublicKey(data.slice(8 + 32, 8 + 64));
+    const arbiter = new PublicKey(data.slice(8 + 64, 8 + 96));
     const nextJobId = view.getBigUint64(8 + 32 + 32 + 32 + 160, true);
-    return { nextJobId, usdcMint };
+    return { nextJobId, usdcMint, arbiter };
   }
 
   async listJobs(): Promise<Job[]> {
@@ -192,13 +199,19 @@ export class SolanaJobService implements JobService {
       else break;
     }
 
-    const accounts = await this.connection.getProgramAccounts(this.programId, {
-      filters: [{ memcmp: { offset: 0, bytes: encoded } }],
-    });
-    const metaMap = await fetchJobMetadataPrefix(`${this.clusterTag}:`);
+    const [accounts, metaMap, cfg] = await Promise.all([
+      this.connection.getProgramAccounts(this.programId, {
+        filters: [{ memcmp: { offset: 0, bytes: encoded } }],
+      }),
+      fetchJobMetadataPrefix(`${this.clusterTag}:`),
+      this.readNextJobIdAndMint().catch(() => null),
+    ]);
     return accounts
       .map((acc) => {
         const decoded = decodeSolanaJobAccount(acc.pubkey, acc.account.data);
+        if (cfg) {
+          decoded.job.arbiterAddress = cfg.arbiter.toBase58();
+        }
         const key = `${this.clusterTag}:${decoded.jobId.toString()}`;
         return hydrateJobWithMetadata(decoded.job, metaMap[key]);
       })
@@ -209,10 +222,16 @@ export class SolanaJobService implements JobService {
     if (!/^(sol-)?\d+$/.test(jobId)) return null;
     const id = this.parseJobId(jobId);
     const pda = this.getJobPda(id);
-    const acc = await this.connection.getAccountInfo(pda);
+    const [acc, meta, cfg] = await Promise.all([
+      this.connection.getAccountInfo(pda),
+      fetchJobMetadata(this.metaKey(id)),
+      this.readNextJobIdAndMint().catch(() => null),
+    ]);
     if (!acc) return null;
     const decoded = decodeSolanaJobAccount(pda, acc.data);
-    const meta = await fetchJobMetadata(this.metaKey(id));
+    if (cfg) {
+      decoded.job.arbiterAddress = cfg.arbiter.toBase58();
+    }
     return hydrateJobWithMetadata(decoded.job, meta);
   }
 
@@ -487,23 +506,35 @@ export class SolanaJobService implements JobService {
   async submitProof(jobId: string, input: SubmitProofInput): Promise<Job> {
     const job = await this.getJob(jobId);
     if (!job) throw new Error("Job not found on Solana.");
-    const proofPlaceholder = new Uint8Array([1, 2, 3, 4]);
+    const proved = input.proofHex
+      ? null
+      : await generateProofApi({ passed: input.passed, thresholdBps: job.thresholdBps });
+    // Keep proof payload compact inside Solana's 1232-byte tx limit (SHA-256 digest when Noir UltraHonk proof > 256B)
+    const rawHex = (input.proofHex || proved?.proofHex || "0x01").replace(/^0x/, "");
+    let proofPayload = new Uint8Array(
+      (rawHex.match(/.{1,2}/g) || ["01"]).map((b) => parseInt(b, 16) || 0)
+    );
+    if (proofPayload.length > 256) {
+      const digest = await crypto.subtle.digest("SHA-256", proofPayload);
+      proofPayload = new Uint8Array(digest);
+    }
     const vecLen = new Uint8Array(4);
-    new DataView(vecLen.buffer).setUint32(0, proofPlaceholder.length, true);
+    new DataView(vecLen.buffer).setUint32(0, proofPayload.length, true);
     const extra = concatUint8([
       vecLen,
-      proofPlaceholder,
+      proofPayload,
       hexToBytes32(job.labelsCommitment),
       hexToBytes32(input.predictionsCommitment || job.predictionsCommitment),
       u16ToLe(job.thresholdBps ?? 9000),
       new Uint8Array([input.passed ? 1 : 0]),
     ]);
     const updated = await this.sendSettleIx(jobId, "submit_check_proof", extra);
+    const modeLabel = proved?.mode === "noir-ultrahonk" ? "Noir UltraHonk digest" : "Commitment check";
     await saveJobMetadata(this.metaKey(jobId), {
       proofResult: input.passed ? "Passed" : "Failed",
       rulingReason: input.passed
-        ? "On-chain Lane A proof commitment passed threshold check."
-        : "On-chain Lane A proof commitment missed threshold check.",
+        ? `${modeLabel}: Lane A proof passed threshold check.`
+        : `${modeLabel}: Lane A proof missed threshold check.`,
     });
     return (await this.getJob(jobId)) ?? updated;
   }
@@ -512,39 +543,31 @@ export class SolanaJobService implements JobService {
     return this.autoRelease(jobId);
   }
 
-  private async postJuryAction(
+  private async runJuryStep(
     jobId: string,
     action: "commit" | "reveal" | "run"
   ): Promise<Job> {
-    const res = await fetch("/api/jury", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jobId,
-        cluster: this.clusterTag,
-        action,
-        metaKey: this.metaKey(jobId),
-      }),
+    await triggerJuryApi({
+      jobId,
+      cluster: this.clusterTag,
+      action,
+      metaKey: this.metaKey(jobId),
     });
-    const data = (await res.json()) as { error?: string };
-    if (!res.ok) {
-      throw new Error(data.error || "Jury execution failed.");
-    }
     const updated = await this.getJob(jobId);
     if (!updated) throw new Error("Job not found after jury execution.");
     return updated;
   }
 
   async runJuryCommit(jobId: string): Promise<Job> {
-    return this.postJuryAction(jobId, "commit");
+    return this.runJuryStep(jobId, "commit");
   }
 
   async runJuryReveal(jobId: string): Promise<Job> {
-    return this.postJuryAction(jobId, "reveal");
+    return this.runJuryStep(jobId, "reveal");
   }
 
   async runJury(jobId: string): Promise<Job> {
-    return this.postJuryAction(jobId, "run");
+    return this.runJuryStep(jobId, "run");
   }
 
   async finalizeRound(jobId: string): Promise<Job> {
@@ -635,8 +658,31 @@ export class SolanaJobService implements JobService {
     );
   }
 
-  subscribe(): () => void {
-    return () => {};
+  subscribe(jobId: string, cb: (job: Job, events: AuditEvent[]) => void): () => void {
+    if (typeof window === "undefined" || !/^(sol-)?\d+$/.test(jobId)) {
+      return () => {};
+    }
+    const id = this.parseJobId(jobId);
+    const pda = this.getJobPda(id);
+    let subId: number | null = null;
+    try {
+      subId = this.connection.onAccountChange(
+        pda,
+        () => {
+          void Promise.all([this.getJob(jobId), this.getAudit(jobId)]).then(([j, evs]) => {
+            if (j) cb(j, evs);
+          });
+        },
+        "confirmed"
+      );
+    } catch {
+      subId = null;
+    }
+    return () => {
+      if (subId !== null) {
+        void this.connection.removeAccountChangeListener(subId).catch(() => {});
+      }
+    };
   }
 
   async resetDemoData(): Promise<void> {

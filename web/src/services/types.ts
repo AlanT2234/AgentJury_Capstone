@@ -137,6 +137,8 @@ export interface CreateJobInput {
 export interface SubmitProofInput {
   predictionsCommitment: string;
   passed: boolean;
+  proofHex?: string;
+  publicInputs?: string[];
 }
 
 export interface DeliverInput {

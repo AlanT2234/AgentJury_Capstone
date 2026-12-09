@@ -3,6 +3,10 @@ import { Keypair, PublicKey } from "@solana/web3.js";
 import { decodeSolanaJobAccount } from "../solanaCodec";
 import { computeSolanaVoteCommitment, deriveDeterministicSalt } from "../solanaServer";
 import { hydrateJobWithMetadata } from "../evidenceClient";
+import { computeBundleSha256 } from "../evidenceStore";
+import { buildRedactedJuryPrompt, parseVerdictJson } from "../liveJurors";
+import { resolveEffectiveRole } from "../walletRole";
+import { computeEvmVoteCommitment, deriveEvmDeterministicSalt } from "../evmServer";
 
 describe("Solana codec, deterministic salt/commitments, and evidence hydration", () => {
   it("computes deterministic 32-byte vote commitments and salts", () => {
@@ -36,16 +40,16 @@ describe("Solana codec, deterministic salt/commitments, and evidence hydration",
     const provider = Keypair.generate().publicKey;
     const buf = new Uint8Array(600);
     const view = new DataView(buf.buffer);
-    let offset = 8; // discriminator
+    let offset = 8;
     view.setBigUint64(offset, 7n, true);
     offset += 8;
     buf.set(client.toBytes(), offset);
     offset += 32;
     buf.set(provider.toBytes(), offset);
     offset += 32;
-    view.setBigUint64(offset, 500_000_000n, true); // 500 USDC
+    view.setBigUint64(offset, 500_000_000n, true);
     offset += 8;
-    offset += 32; // spec_hash
+    offset += 32;
     view.setBigInt64(offset, 1_750_010_000n, true);
     offset += 8;
     view.setBigInt64(offset, 3600n, true);
@@ -54,17 +58,17 @@ describe("Solana codec, deterministic salt/commitments, and evidence hydration",
     offset += 8;
     view.setBigInt64(offset, 7200n, true);
     offset += 8;
-    offset += 32 * 3; // deliverable, labels, preds
+    offset += 32 * 3;
     view.setUint16(offset, 0, true);
     offset += 2;
-    buf[offset++] = 1; // B_SUBJECTIVE
-    buf[offset++] = 3; // Disputed
-    buf[offset++] = 1; // round 1
-    offset += 32; // evidence_root
-    buf[offset++] = 0; // ruling
-    buf[offset++] = 0; // has_ruling
-    offset += 8; // round_finalized_at
-    view.setBigUint64(offset, 0n, true); // appeal_bond_amount
+    buf[offset++] = 1;
+    buf[offset++] = 3;
+    buf[offset++] = 1;
+    offset += 32;
+    buf[offset++] = 0;
+    buf[offset++] = 0;
+    offset += 8;
+    view.setBigUint64(offset, 0n, true);
     offset += 8;
     buf.set(PublicKey.default.toBytes(), offset);
 
@@ -87,5 +91,93 @@ describe("Solana codec, deterministic salt/commitments, and evidence hydration",
     expect(hydrated.title).toBe("Custom Solana UI Deliverable");
     expect(hydrated.clauses).toEqual(["Clause 1", "Clause 2"]);
     expect(hydrated.evidence.deliverableSummary).toBe("Delivered React app + screenshots");
+
+    const h1 = computeBundleSha256({
+      key: "solana-localnet:7",
+      title: "Custom Solana UI Deliverable",
+      clauses: ["Clause 1", "Clause 2"],
+      updatedAt: 1,
+    });
+    expect(h1).toMatch(/^0x[0-9a-f]{64}$/);
+  });
+
+  it("redacts identities for live LLM jurors, parses JSON verdicts, and infers live wallet roles", () => {
+    const clientPk = Keypair.generate().publicKey.toBase58();
+    const providerPk = Keypair.generate().publicKey.toBase58();
+    const arbiterPk = Keypair.generate().publicKey.toBase58();
+
+    const sampleJob = {
+      id: "sol-1",
+      title: "Test",
+      description: "Test",
+      lane: "B_SUBJECTIVE" as const,
+      status: "Disputed" as const,
+      round: 1,
+      client: { name: "Acme Corp", kind: "company" as const, address: clientPk },
+      provider: { name: "BobBuilder", kind: "agent" as const, address: providerPk },
+      arbiterAddress: arbiterPk,
+      arbiterName: "Arbiter",
+      amount: 100_000_000n,
+      clauses: ["Acme Corp requires clean unit tests"],
+      createdAt: 0,
+      updatedAt: 0,
+      deliverBy: 0,
+      reviewWindowSeconds: 3600,
+      reviewWindowEnds: 0,
+      proofStatus: "none" as const,
+      evidence: {
+        deliverableSummary: `BobBuilder (${providerPk}) delivered full code.`,
+        testOutput: "All tests passed",
+        clientStatement: "Acme Corp claims clause 1 incomplete.",
+        providerStatement: "BobBuilder verified all checks.",
+      },
+      verdicts: [],
+    };
+
+    const { userPrompt, promptHash } = buildRedactedJuryPrompt(sampleJob, 1);
+    expect(userPrompt).not.toContain("Acme Corp");
+    expect(userPrompt).not.toContain("BobBuilder");
+    expect(userPrompt).not.toContain(providerPk);
+    expect(promptHash).toMatch(/^0x[0-9a-f]{64}$/);
+
+    const parsed = parseVerdictJson(
+      '```json\n{"outcome":"PayProvider","cited_clauses":[1],"confidence":0.89,"rationale":"Passed all checks."}\n```'
+    );
+    expect(parsed.outcome).toBe("PayProvider");
+    expect(parsed.cited_clauses).toEqual([1]);
+
+    expect(
+      resolveEffectiveRole({
+        chainMode: "solana-localnet",
+        demoRole: "observer",
+        job: sampleJob,
+        solanaAddress: providerPk,
+        evmAddress: null,
+      }).effectiveRole
+    ).toBe("provider");
+
+    expect(
+      resolveEffectiveRole({
+        chainMode: "solana-localnet",
+        demoRole: "client",
+        job: sampleJob,
+        solanaAddress: Keypair.generate().publicKey.toBase58(),
+        evmAddress: null,
+      }).effectiveRole
+    ).toBe("observer");
+
+    const evmSalt = deriveEvmDeterministicSalt(
+      "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+      1n,
+      1
+    );
+    const evmCommit = computeEvmVoteCommitment({
+      jobId: 1n,
+      round: 1,
+      juror: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      outcome: "Split",
+      salt: evmSalt,
+    });
+    expect(evmCommit).toMatch(/^0x[0-9a-f]{64}$/);
   });
 });

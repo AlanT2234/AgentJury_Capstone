@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import {
+  fetchMetadataFromIpfs,
   getJobMetadata,
+  getJobMetadataByHash,
   listJobMetadata,
   upsertJobMetadata,
   type StoredJobMetadata,
@@ -9,10 +11,20 @@ import {
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const key = searchParams.get("key");
+  const hash = searchParams.get("hash");
+  const cid = searchParams.get("cid");
   const prefix = searchParams.get("prefix");
 
   if (key) {
     const metadata = await getJobMetadata(key);
+    return NextResponse.json({ metadata });
+  }
+  if (hash) {
+    const metadata = await getJobMetadataByHash(hash);
+    return NextResponse.json({ metadata });
+  }
+  if (cid) {
+    const metadata = await fetchMetadataFromIpfs(cid);
     return NextResponse.json({ metadata });
   }
   const items = await listJobMetadata(prefix || undefined);

@@ -4,6 +4,9 @@ import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
+import { useWallet } from "@solana/wallet-adapter-react";
+import { useMetaMask } from "@/components/providers/MetaMaskProvider";
+import { resolveEffectiveRole } from "@/lib/walletRole";
 import { jobService } from "@/services";
 import type { AuditEvent, Job, Outcome } from "@/services/types";
 import { formatUsdc } from "@/lib/format";
@@ -33,9 +36,12 @@ export default function JobDetailPage() {
   const jobId = params.id;
 
   const role = useDemoStore((s) => s.role);
+  const chainMode = useDemoStore((s) => s.chainMode);
   const upsertJob = useDemoStore((s) => s.upsertJob);
   const addToast = useDemoStore((s) => s.addToast);
   const announce = useDemoStore((s) => s.announce);
+  const { publicKey } = useWallet();
+  const mm = useMetaMask();
 
   const [job, setJob] = useState<Job | null>(null);
   const [events, setEvents] = useState<AuditEvent[]>([]);
@@ -126,6 +132,14 @@ export default function JobDetailPage() {
       </div>
     );
   }
+
+  const { effectiveRole, isLiveChain, connectedAddress } = resolveEffectiveRole({
+    chainMode,
+    demoRole: role,
+    job,
+    solanaAddress: publicKey?.toBase58() ?? null,
+    evmAddress: mm.address ?? null,
+  });
 
   const resolutionTabLabel = job.lane === "A_OBJECTIVE" ? "Proof" : "Jury";
 
@@ -226,7 +240,7 @@ export default function JobDetailPage() {
             {activeTab === "evidence" && (
               <EvidenceTab
                 job={job}
-                role={role}
+                role={effectiveRole}
                 busy={busy}
                 onSubmitStatement={(side, statement, testOutput) =>
                   run(
@@ -240,7 +254,7 @@ export default function JobDetailPage() {
               (job.lane === "A_OBJECTIVE" ? (
                 <ProofTab
                   job={job}
-                  canSubmitProof={role === "client"}
+                  canSubmitProof={effectiveRole === "client"}
                   busy={busy}
                   onSubmitProof={(passed) =>
                     run(`Submitted ZK proof (${passed ? "Passed" : "Failed"})`, () =>
@@ -277,7 +291,9 @@ export default function JobDetailPage() {
         <aside className="space-y-4">
           <ActionsPanel
             job={job}
-            role={role}
+            role={effectiveRole}
+            isLiveChain={isLiveChain}
+            connectedAddress={connectedAddress}
             busy={busy}
             onFund={() => run("Escrow funded", () => jobService.fund(job.id))}
             onDeliver={(input) =>

@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AuditEvent, JobEvidence, ProofResult, Verdict } from "@/services/types";
 
 export interface StoredJobMetadata {
   key: string;
+  bundleHash?: string;
+  ipfsCid?: string;
   title?: string;
   description?: string;
   clauses?: string[];
@@ -27,6 +30,57 @@ type StoreShape = Record<string, StoredJobMetadata>;
 
 let writeQueue = Promise.resolve();
 
+export function computeBundleSha256(meta: Omit<StoredJobMetadata, "bundleHash" | "ipfsCid">): string {
+  const canonical = JSON.stringify({
+    title: meta.title ?? "",
+    description: meta.description ?? "",
+    clauses: meta.clauses ?? [],
+    evidence: meta.evidence ?? {},
+    appealReason: meta.appealReason ?? "",
+    appealSupplementalOutput: meta.appealSupplementalOutput ?? "",
+    appealPostedBy: meta.appealPostedBy ?? "",
+  });
+  return "0x" + createHash("sha256").update(canonical).digest("hex");
+}
+
+async function pinMetadataToIpfs(meta: StoredJobMetadata): Promise<string | undefined> {
+  const jwt = process.env.PINATA_JWT;
+  if (!jwt) return undefined;
+  try {
+    const res = await fetch("https://api.pinata.cloud/pinning/pinJSONToIPFS", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        pinataMetadata: { name: `agentjury-${meta.key}` },
+        pinataContent: meta,
+      }),
+    });
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as { IpfsHash?: string };
+    return data.IpfsHash;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function fetchMetadataFromIpfs(cid: string): Promise<StoredJobMetadata | null> {
+  if (!/^[a-zA-Z0-9]+$/.test(cid)) return null;
+  const gateway = (process.env.IPFS_GATEWAY_URL || "https://gateway.pinata.cloud/ipfs").replace(
+    /\/+$/,
+    ""
+  );
+  try {
+    const res = await fetch(`${gateway}/${cid}`);
+    if (!res.ok) return null;
+    return (await res.json()) as StoredJobMetadata;
+  } catch {
+    return null;
+  }
+}
+
 async function readStore(): Promise<StoreShape> {
   try {
     const raw = await readFile(STORE_PATH, "utf8");
@@ -45,6 +99,15 @@ async function writeStore(store: StoreShape): Promise<void> {
 export async function getJobMetadata(key: string): Promise<StoredJobMetadata | null> {
   const store = await readStore();
   return store[key] ?? null;
+}
+
+export async function getJobMetadataByHash(hash: string): Promise<StoredJobMetadata | null> {
+  const store = await readStore();
+  const target = hash.toLowerCase();
+  for (const v of Object.values(store)) {
+    if (v.bundleHash?.toLowerCase() === target) return v;
+  }
+  return null;
 }
 
 export async function listJobMetadata(prefix?: string): Promise<StoreShape> {
@@ -76,7 +139,7 @@ export async function upsertJobMetadata(
         ? [...(prev.extraEvents ?? []), ...patch.extraEvents].slice(-40)
         : prev.extraEvents;
 
-    const next: StoredJobMetadata = {
+    const draft: StoredJobMetadata = {
       ...prev,
       ...patch,
       key,
@@ -85,9 +148,15 @@ export async function upsertJobMetadata(
       extraEvents: mergedEvents,
       updatedAt: Date.now(),
     };
-    store[key] = next;
+    draft.bundleHash = computeBundleSha256(draft);
+    const cid = await pinMetadataToIpfs(draft);
+    if (cid) {
+      draft.ipfsCid = cid;
+    }
+
+    store[key] = draft;
     await writeStore(store);
-    result = next;
+    result = draft;
   });
   await writeQueue;
   return result;

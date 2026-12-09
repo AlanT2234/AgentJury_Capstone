@@ -43,6 +43,53 @@ export async function saveJobMetadata(
   }
 }
 
+export async function triggerJuryApi(params: {
+  jobId: string;
+  cluster: string;
+  action: "commit" | "reveal" | "run";
+  metaKey: string;
+}): Promise<void> {
+  const res = await fetch("/api/jury", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json()) as { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || "Jury execution failed.");
+  }
+}
+
+export async function generateProofApi(params: {
+  passed: boolean;
+  thresholdBps?: number;
+}): Promise<{
+  mode: string;
+  proofHex: string;
+  publicInputs: string[];
+  labelsCommitment: string;
+  predictionsCommitment: string;
+} | null> {
+  if (typeof window === "undefined") return null;
+  try {
+    const res = await fetch("/api/prove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      mode: string;
+      proofHex: string;
+      publicInputs: string[];
+      labelsCommitment: string;
+      predictionsCommitment: string;
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function hydrateJobWithMetadata(
   job: Job,
   meta: StoredJobMetadata | null | undefined

@@ -18,6 +18,8 @@ import { AppealDialog } from "@/components/jobs/AppealDialog";
 interface ActionsPanelProps {
   job: Job;
   role: DemoRole;
+  isLiveChain?: boolean;
+  connectedAddress?: string | null;
   busy: boolean;
   onFund: () => Promise<void>;
   onDeliver: (input: {
@@ -50,6 +52,8 @@ interface ActionsPanelProps {
 export function ActionsPanel({
   job,
   role,
+  isLiveChain = false,
+  connectedAddress = null,
   busy,
   onFund,
   onDeliver,
@@ -105,9 +109,14 @@ export function ActionsPanel({
           Actions
         </h2>
         <span className="rounded-full border border-slate-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold capitalize text-slate-700">
-          Viewing as: {role}
+          {isLiveChain ? `Wallet role: ${role}` : `Viewing as: ${role}`}
         </span>
       </div>
+      {isLiveChain && !connectedAddress && (
+        <p className="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-dark">
+          Connect a wallet in the header to sign transactions as Client, Provider, or Arbiter.
+        </p>
+      )}
 
       <div className="mt-4 space-y-3">
         {/* Settled */}
@@ -133,8 +142,10 @@ export function ActionsPanel({
               </button>
             ) : (
               <p className="rounded-lg border border-slate-300 bg-white/80 p-3 text-xs text-slate-700">
-                Waiting for <strong>Client</strong> to fund escrow. Switch Demo view to Client to
-                fund.
+                Waiting for <strong>Client</strong> to fund escrow.{" "}
+                {isLiveChain
+                  ? `Connect Client wallet (${job.client.address.slice(0, 6)}…${job.client.address.slice(-4)}) to fund.`
+                  : "Switch Demo view to Client to fund."}
               </p>
             )}
           </>
@@ -250,8 +261,10 @@ export function ActionsPanel({
               </div>
             ) : (
               <p className="rounded-lg border border-slate-300 bg-white/80 p-3 text-xs text-slate-700">
-                Waiting for <strong>Provider</strong> to submit deliverable &amp; evidence. Switch
-                Demo view to Provider to deliver.
+                Waiting for <strong>Provider</strong> to submit deliverable &amp; evidence.{" "}
+                {isLiveChain
+                  ? `Connect Provider wallet (${job.provider.address.slice(0, 6)}…${job.provider.address.slice(-4)}) to deliver.`
+                  : "Switch Demo view to Provider to deliver."}
               </p>
             )}
           </>
@@ -454,7 +467,9 @@ export function ActionsPanel({
                 </button>
               ) : (
                 <p className="text-xs text-slate-600">
-                  Switch Demo view to Client or Provider to appeal this ruling.
+                  {isLiveChain
+                    ? "Connect the Client or Provider wallet for this job to appeal."
+                    : "Switch Demo view to Client or Provider to appeal this ruling."}
                 </p>
               )}
               <button

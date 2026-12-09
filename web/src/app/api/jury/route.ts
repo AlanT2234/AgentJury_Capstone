@@ -6,12 +6,10 @@ import {
   getAssociatedTokenAddressSync,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
-import { getJobMetadata, upsertJobMetadata } from "@/lib/evidenceStore";
-import {
-  buildCommittedPanel,
-  computeStrictMajorityOutcome,
-  evaluateRevealedRound,
-} from "@/lib/juryEvaluator";
+import type { Hex } from "viem";
+import { getJobMetadata, upsertJobMetadata, type StoredJobMetadata } from "@/lib/evidenceStore";
+import { computeStrictMajorityOutcome } from "@/lib/juryEvaluator";
+import { evaluateRoundWithLiveLlms } from "@/lib/liveJurors";
 import { decodeSolanaJobAccount } from "@/lib/solanaCodec";
 import {
   anchorDisc,
@@ -22,19 +20,28 @@ import {
   sendAndConfirmHttp,
   u64Le,
 } from "@/lib/solanaServer";
-import type { AuditEvent, Job } from "@/services/types";
+import {
+  computeEvmVoteCommitment,
+  deriveEvmDeterministicSalt,
+  EVM_JURY_ESCROW_ABI,
+  getEvmClusterClients,
+} from "@/lib/evmServer";
+import type { AuditEvent, Job, Outcome, Verdict } from "@/services/types";
+
+const ZERO_BYTES32: Hex =
+  "0x0000000000000000000000000000000000000000000000000000000000000000";
 
 function parseNumericJobId(jobIdStr: string): bigint {
-  const clean = jobIdStr.replace(/^sol-/, "");
+  const clean = jobIdStr.replace(/^(sol|arc)-/, "");
   if (!/^\d+$/.test(clean)) {
-    throw new Error(`Invalid Solana job ID "${jobIdStr}".`);
+    throw new Error(`Invalid job ID "${jobIdStr}".`);
   }
   return BigInt(clean);
 }
 
 function hydrateJobForJury(
   decodedJob: Job,
-  meta: Awaited<ReturnType<typeof getJobMetadata>>
+  meta: StoredJobMetadata | null
 ): Job {
   if (!meta) return decodedJob;
   return {
@@ -59,6 +66,228 @@ function hydrateJobForJury(
   };
 }
 
+function outcomeUint(outcome: Outcome): number {
+  return outcome === "PayProvider" ? 0 : outcome === "RefundClient" ? 1 : 2;
+}
+
+async function handleEvmJury(params: {
+  jobId: string;
+  cluster: string;
+  action: "commit" | "reveal" | "run";
+  metaKey: string;
+}) {
+  const numId = parseNumericJobId(params.jobId);
+  const { escrowAddress, publicClient, jurors } = getEvmClusterClients(params.cluster);
+  const raw = await publicClient.readContract({
+    address: escrowAddress,
+    abi: EVM_JURY_ESCROW_ABI,
+    functionName: "getJob",
+    args: [numId],
+  });
+  if (raw.lane !== 1) {
+    return NextResponse.json({ error: "AI Jury only applies to Lane B jobs." }, { status: 400 });
+  }
+
+  const targetRound = Number(raw.round) === 0 ? 1 : Number(raw.round);
+  if (targetRound !== 1 && targetRound !== 2) {
+    return NextResponse.json(
+      { error: `Jury rounds are only 1 or 2 (current round: ${targetRound}).` },
+      { status: 400 }
+    );
+  }
+
+  const meta = await getJobMetadata(params.metaKey);
+  const baseJob: Job = {
+    id: `arc-${numId.toString()}`,
+    title: `Arc Escrow #${numId.toString()}`,
+    description: `EVM JuryEscrow at ${escrowAddress}`,
+    lane: "B_SUBJECTIVE",
+    status: raw.status === 3 ? "Disputed" : raw.status === 4 ? "Revealing" : "Settled",
+    round: targetRound,
+    client: { name: "Client", kind: "human", address: raw.client },
+    provider: { name: "Provider", kind: "human", address: raw.provider },
+    arbiterAddress: "Arc Arbiter",
+    arbiterName: "Arc Arbiter",
+    amount: raw.amount,
+    clauses: ["On-chain specification clauses."],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    deliverBy: Number(raw.deliverBy) * 1000,
+    reviewWindowSeconds: Number(raw.reviewWindow),
+    reviewWindowEnds: Number(raw.deliverBy) * 1000,
+    proofStatus: "none",
+    appealBond:
+      raw.appealBondAmount > 0n
+        ? {
+            amount: raw.appealBondAmount,
+            postedBy:
+              raw.appealBondPayer.toLowerCase() === raw.client.toLowerCase()
+                ? "client"
+                : "provider",
+            round: targetRound,
+            status: "locked",
+          }
+        : undefined,
+    evidence: {
+      deliverableSummary: "On-chain deliverable",
+      testOutput: "On-chain evidence",
+      clientStatement: "Client dispute",
+      providerStatement: "Provider response",
+    },
+    verdicts: [],
+  };
+
+  const hydratedJob = hydrateJobForJury(baseJob, meta);
+  const panelSize = targetRound === 1 ? 3 : 5;
+  const cachedRound = (meta?.verdicts ?? []).filter(
+    (v) => v.round === targetRound && v.outcome
+  );
+  const evaluated =
+    cachedRound.length === panelSize
+      ? { verdicts: cachedRound, liveCount: 0 }
+      : await evaluateRoundWithLiveLlms(hydratedJob, targetRound);
+
+  const existingVerdicts = (meta?.verdicts ?? []).filter((v) => v.round !== targetRound);
+  const newEvents: AuditEvent[] = [];
+
+  if (params.action === "commit" || params.action === "run") {
+    for (let i = 0; i < panelSize; i++) {
+      const juror = jurors[i];
+      const existingComm = await publicClient.readContract({
+        address: escrowAddress,
+        abi: EVM_JURY_ESCROW_ABI,
+        functionName: "voteCommitments",
+        args: [numId, targetRound, juror.account.address],
+      });
+      if (existingComm !== ZERO_BYTES32) continue;
+
+      const v = evaluated.verdicts[i];
+      const outcome = v.outcome ?? "RefundClient";
+      const salt = deriveEvmDeterministicSalt(juror.privateKey, numId, targetRound);
+      const commitment = computeEvmVoteCommitment({
+        jobId: numId,
+        round: targetRound,
+        juror: juror.account.address,
+        outcome,
+        salt,
+      });
+      const txHash = await juror.walletClient.writeContract({
+        address: escrowAddress,
+        abi: EVM_JURY_ESCROW_ABI,
+        functionName: "commitVote",
+        args: [numId, targetRound, commitment],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: txHash });
+      newEvents.push({
+        id: `${hydratedJob.id}-commit-r${targetRound}-${i}-${Date.now()}`,
+        jobId: hydratedJob.id,
+        type: "VoteCommitted",
+        timestamp: Date.now(),
+        txHash,
+        actor: v.vendor,
+        details: `Round ${targetRound}: ${v.vendor} committed keccak256 vote on Arc.`,
+      });
+    }
+
+    if (params.action === "commit") {
+      const sealed: Verdict[] = evaluated.verdicts.map((v) => ({
+        ...v,
+        state: "sealed",
+      }));
+      await upsertJobMetadata(params.metaKey, {
+        verdicts: [...existingVerdicts, ...sealed],
+        extraEvents: newEvents,
+      });
+      return NextResponse.json({
+        ok: true,
+        round: targetRound,
+        phase: "committed",
+        liveCount: evaluated.liveCount,
+      });
+    }
+  }
+
+  if (params.action === "reveal" || params.action === "run") {
+    for (let i = 0; i < panelSize; i++) {
+      const juror = jurors[i];
+      const alreadyRev = await publicClient.readContract({
+        address: escrowAddress,
+        abi: EVM_JURY_ESCROW_ABI,
+        functionName: "hasRevealed",
+        args: [numId, targetRound, juror.account.address],
+      });
+      if (alreadyRev) continue;
+
+      const v = evaluated.verdicts[i];
+      if (v.state === "no_reveal" || !v.outcome) continue;
+      const salt = deriveEvmDeterministicSalt(juror.privateKey, numId, targetRound);
+      const outputHash = ("0x" +
+        createHash("sha256")
+          .update(v.rationale || `${hydratedJob.id}-${targetRound}-${i}`)
+          .digest("hex")) as Hex;
+      const txHash = await juror.walletClient.writeContract({
+        address: escrowAddress,
+        abi: EVM_JURY_ESCROW_ABI,
+        functionName: "revealVote",
+        args: [numId, targetRound, outcomeUint(v.outcome), salt, outputHash],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: txHash });
+      newEvents.push({
+        id: `${hydratedJob.id}-reveal-r${targetRound}-${i}-${Date.now()}`,
+        jobId: hydratedJob.id,
+        type: "VoteRevealed",
+        timestamp: Date.now(),
+        txHash,
+        actor: v.vendor,
+        details: `Round ${targetRound}: ${v.vendor} revealed ${v.outcome} on Arc.`,
+      });
+    }
+
+    const roundState = await publicClient.readContract({
+      address: escrowAddress,
+      abi: EVM_JURY_ESCROW_ABI,
+      functionName: "getRoundState",
+      args: [numId, targetRound],
+    });
+    let rulingReasonPatch: string | undefined;
+    if (roundState.commitCount > 0 && roundState.revealCount === roundState.commitCount) {
+      const finHash = await jurors[0].walletClient.writeContract({
+        address: escrowAddress,
+        abi: EVM_JURY_ESCROW_ABI,
+        functionName: "finalizeRound",
+        args: [numId],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: finHash });
+      const majority = computeStrictMajorityOutcome(evaluated.verdicts);
+      rulingReasonPatch = majority
+        ? `Round ${targetRound} majority selected ${majority}.`
+        : `Round ${targetRound} produced no strict majority and escalated.`;
+      newEvents.push({
+        id: `${hydratedJob.id}-fin-r${targetRound}-${Date.now()}`,
+        jobId: hydratedJob.id,
+        type: "RoundFinalized",
+        timestamp: Date.now(),
+        txHash: finHash,
+        actor: "EscrowVault",
+        details: rulingReasonPatch,
+      });
+    }
+
+    await upsertJobMetadata(params.metaKey, {
+      verdicts: [...existingVerdicts, ...evaluated.verdicts],
+      ...(rulingReasonPatch ? { rulingReason: rulingReasonPatch } : {}),
+      extraEvents: newEvents,
+    });
+  }
+
+  return NextResponse.json({
+    ok: true,
+    round: targetRound,
+    phase: "revealed",
+    liveCount: evaluated.liveCount,
+  });
+}
+
 export async function POST(request: Request) {
   try {
     const body = (await request.json()) as {
@@ -74,6 +303,10 @@ export async function POST(request: Request) {
     const action = body.action || "run";
     const numId = parseNumericJobId(body.jobId);
     const metaKey = body.metaKey || `${cluster}:${numId.toString()}`;
+
+    if (cluster.startsWith("arc-")) {
+      return await handleEvmJury({ jobId: body.jobId, cluster, action, metaKey });
+    }
 
     const { connection, programId, jurors } = await loadClusterJurorKeypairs(cluster);
     const [configPda] = PublicKey.findProgramAddressSync([Buffer.from("config")], programId);
@@ -103,8 +336,13 @@ export async function POST(request: Request) {
     }
 
     const panelSize = targetRound === 1 ? 3 : 5;
-    const panelCommitted = buildCommittedPanel(hydratedJob.id, targetRound);
-    const evaluatedVerdicts = evaluateRevealedRound(hydratedJob, panelCommitted, targetRound);
+    const cachedRound = (meta?.verdicts ?? []).filter(
+      (v) => v.round === targetRound && v.outcome
+    );
+    const evaluated =
+      cachedRound.length === panelSize
+        ? { verdicts: cachedRound, liveCount: 0 }
+        : await evaluateRoundWithLiveLlms(hydratedJob, targetRound);
 
     const existingVerdicts = (meta?.verdicts ?? []).filter((v) => v.round !== targetRound);
     const newEvents: AuditEvent[] = [];
@@ -115,7 +353,7 @@ export async function POST(request: Request) {
         const alreadyCommitted = decoded.commitments[i].some((b) => b !== 0);
         if (alreadyCommitted) continue;
 
-        const v = evaluatedVerdicts[i];
+        const v = evaluated.verdicts[i];
         const outcome = v.outcome ?? "RefundClient";
         const jurorKp = jurors[i];
         const salt = deriveDeterministicSalt(jurorKp.secretKey, numId, targetRound);
@@ -143,29 +381,37 @@ export async function POST(request: Request) {
           type: "VoteCommitted",
           timestamp: Date.now(),
           txHash: sig,
-          actor: panelCommitted[i].vendor,
-          details: `Round ${targetRound}: ${panelCommitted[i].vendor} committed SHA-256 vote on Solana.`,
+          actor: v.vendor,
+          details: `Round ${targetRound}: ${v.vendor} committed SHA-256 vote on Solana.`,
         });
       }
 
       if (action === "commit") {
+        const sealed: Verdict[] = evaluated.verdicts.map((v) => ({
+          ...v,
+          state: "sealed",
+        }));
         await upsertJobMetadata(metaKey, {
-          verdicts: [...existingVerdicts, ...panelCommitted],
+          verdicts: [...existingVerdicts, ...sealed],
           extraEvents: newEvents,
         });
-        return NextResponse.json({ ok: true, round: targetRound, phase: "committed" });
+        return NextResponse.json({
+          ok: true,
+          round: targetRound,
+          phase: "committed",
+          liveCount: evaluated.liveCount,
+        });
       }
     }
 
     if (action === "reveal" || action === "run") {
-      // Re-read on-chain state in case commits just landed
       const freshInfo = await connection.getAccountInfo(jobPda);
       const freshDecoded = freshInfo ? decodeSolanaJobAccount(jobPda, freshInfo.data) : decoded;
       const revealDisc = anchorDisc("reveal_vote");
 
       for (let i = 0; i < panelSize; i++) {
         if (freshDecoded.revealed[i]) continue;
-        const v = evaluatedVerdicts[i];
+        const v = evaluated.verdicts[i];
         if (v.state === "no_reveal" || !v.outcome) continue;
 
         const jurorKp = jurors[i];
@@ -201,7 +447,9 @@ export async function POST(request: Request) {
       }
 
       const afterRevealInfo = await connection.getAccountInfo(jobPda);
-      const afterReveal = afterRevealInfo ? decodeSolanaJobAccount(jobPda, afterRevealInfo.data) : freshDecoded;
+      const afterReveal = afterRevealInfo
+        ? decodeSolanaJobAccount(jobPda, afterRevealInfo.data)
+        : freshDecoded;
       let rulingReasonPatch: string | undefined;
 
       if (
@@ -249,7 +497,7 @@ export async function POST(request: Request) {
             finIx
           );
           const finSig = await sendAndConfirmHttp(connection, finTx, [signerKp]);
-          const majority = computeStrictMajorityOutcome(evaluatedVerdicts);
+          const majority = computeStrictMajorityOutcome(evaluated.verdicts);
           rulingReasonPatch = majority
             ? `Round ${targetRound} majority selected ${majority}. Appeal window open.`
             : `Round ${targetRound} produced no strict majority and escalated.`;
@@ -266,16 +514,21 @@ export async function POST(request: Request) {
       }
 
       await upsertJobMetadata(metaKey, {
-        verdicts: [...existingVerdicts, ...evaluatedVerdicts],
+        verdicts: [...existingVerdicts, ...evaluated.verdicts],
         ...(rulingReasonPatch ? { rulingReason: rulingReasonPatch } : {}),
         extraEvents: newEvents,
       });
     }
 
-    return NextResponse.json({ ok: true, round: targetRound, phase: "revealed" });
+    return NextResponse.json({
+      ok: true,
+      round: targetRound,
+      phase: "revealed",
+      liveCount: evaluated.liveCount,
+    });
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to run Solana AI jury." },
+      { error: err instanceof Error ? err.message : "Failed to run AI jury." },
       { status: 500 }
     );
   }

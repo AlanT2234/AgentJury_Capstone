@@ -132,4 +132,13 @@ pub mod solana {
     pub fn arbiter_rule(ctx: Context<SettleEscrow>, outcome: Outcome) -> Result<()> {
         crate::instructions::escrow::handle_arbiter_rule(ctx, outcome)
     }
+
+    pub fn update_config(
+        ctx: Context<UpdateConfig>,
+        arbiter: Option<Pubkey>,
+        jurors: Option<[Pubkey; 5]>,
+        windows: Option<[i64; 4]>,
+    ) -> Result<()> {
+        crate::instructions::escrow::handle_update_config(ctx, arbiter, jurors, windows)
+    }
 }

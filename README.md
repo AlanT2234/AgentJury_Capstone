@@ -77,7 +77,12 @@ npm run dev
 Use the header chain selector to switch dynamically between **Arc Demo (Mock)**, **Arc Testnet (MetaMask)**, **Arc Anvil Local (MetaMask)**, **Solana Devnet**, **Solana Testnet**, and **Solana Localnet**:
 - Connect **MetaMask** (`window.ethereum` / EIP-6963) on EVM modes (auto-adds/switches to Arc Testnet `5042002` or Arc Anvil `31337`, or binds your address in Demo Mock mode alongside the Demo Wallet fallback).
 - Connect **Phantom** or **Solflare** (`@solana/wallet-adapter-react`) on Solana modes.
-See `web/.env.example` for Arc contract/RPC and Solana program/mint env overrides.
+- Live chain job pages auto-infer your connected wallet's active role (`Client`, `Provider`, `Arbiter`, or `Observer`) and subscribe to real-time account/chain updates.
+- Server API routes:
+  - `/api/prove` — serves `circuits/accuracy` Noir UltraHonk proof artifacts (and evaluates 64-sample label commitments).
+  - `/api/jury` — evaluates redacted disputes using `OpenAI` / `Anthropic` / `Gemini` (with deterministic fallback) and submits commit-reveal transactions for both Solana and Arc EVM.
+  - `/api/evidence` — indexes evidence bundles by SHA-256 `bundleHash` (`?hash=...`) and optionally pins/fetches bundles via Pinata IPFS (`PINATA_JWT`, `IPFS_GATEWAY_URL`).
+See `web/.env.example` for Arc contract/RPC, EVM/Solana juror keys, Pinata IPFS, and LLM API key overrides.
 
 ### 5. Solana Anchor Program (`solana/`)
 Run from `solana/` in WSL Ubuntu:
@@ -86,7 +91,7 @@ cd solana
 anchor build
 anchor test
 ```
-Runs `LiteSVM` tests covering `initialize_config`, happy-path SPL USDC release (`approve`), Lane B commit-reveal (`SHA-256`), and 10% appeal bond escalation & refund/settlement. See [LIMITS.md](docs/LIMITS.md) regarding Solana Lane A Groth16/Sunspot verifier status.
+Runs `LiteSVM` tests covering `initialize_config`, owner-gated `update_config`, happy-path SPL USDC release (`approve`), Lane B commit-reveal (`SHA-256`), and 10% appeal bond escalation & refund/settlement. See [LIMITS.md](docs/LIMITS.md) regarding Solana Lane A Groth16/Sunspot verifier status.
 
 ---
 
