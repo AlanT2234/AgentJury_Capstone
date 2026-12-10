@@ -342,16 +342,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     {faucetBusy ? "Funding…" : "+5k USDC"}
                   </button>
                 )}
-                <WalletMultiButton
-                  style={{
-                    height: "32px",
-                    fontSize: "12px",
-                    borderRadius: "12px",
-                    backgroundColor: "#17283f",
-                    border: "1px solid #475569",
-                    padding: "0 12px",
-                  }}
-                />
+                <div
+                  title={
+                    chainMode === "solana-localnet"
+                      ? "Solana Localnet uses Phantom or Solflare pointed at http://127.0.0.1:8899 (MetaMask Solana supports Devnet/Testnet)."
+                      : "Connect Phantom, Solflare, or MetaMask (with Solana enabled) for Devnet/Testnet."
+                  }
+                >
+                  <WalletMultiButton
+                    style={{
+                      height: "32px",
+                      fontSize: "12px",
+                      borderRadius: "12px",
+                      backgroundColor: "#17283f",
+                      border: "1px solid #475569",
+                      padding: "0 12px",
+                    }}
+                  />
+                </div>
               </div>
             ) : (
               <div key="evm-wallet-controls" className="flex items-center gap-2">
@@ -451,9 +459,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
             <div className="mt-3 flex items-center gap-2 border-t border-slate-700 pt-2.5 text-xs text-slate-300">
               <span className="h-2 w-2 rounded-full bg-teal" aria-hidden="true" />
-              <span>Arc Testnet (5042002) &amp; Solana Devnet/Localnet</span>
+              <span>Arc Testnet (5042002) &amp; Solana Devnet/Testnet/Localnet</span>
             </div>
           </nav>
+        )}
+
+        {isSolanaMode && !publicKey && (
+          <div className="border-t border-slate-800 bg-panel/80 px-4 py-1.5 text-center text-[11px] text-slate-300">
+            {chainMode === "solana-localnet" ? (
+              <span>
+                Solana Localnet (`127.0.0.1:8899`): connect{" "}
+                <strong className="text-amber">Phantom</strong> or{" "}
+                <strong className="text-amber">Solflare</strong> pointed at Localhost (MetaMask
+                Solana supports Devnet &amp; Testnet).
+              </span>
+            ) : (
+              <span>
+                {chainMode === "solana-testnet" ? "Solana Testnet" : "Solana Devnet"}: connect{" "}
+                <strong className="text-amber">Phantom</strong>,{" "}
+                <strong className="text-amber">Solflare</strong>, or{" "}
+                <strong className="text-amber">MetaMask</strong> (with Solana enabled) to sign
+                transactions.
+              </span>
+            )}
+          </div>
         )}
       </header>
 

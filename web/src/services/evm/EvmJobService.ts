@@ -39,6 +39,24 @@ export const DEFAULT_ARC_ESCROW_ADDRESS = (process.env.NEXT_PUBLIC_ARC_ESCROW_AD
 export const DEFAULT_ARC_USDC_ADDRESS = (process.env.NEXT_PUBLIC_ARC_USDC_ADDRESS ||
   "0x3600000000000000000000000000000000000000") as Address;
 
+export function getArcEscrowAddress(chainId: number): Address {
+  if (chainId === 31337) {
+    return (process.env.NEXT_PUBLIC_ARC_LOCAL_ESCROW_ADDRESS ||
+      DEFAULT_ARC_ESCROW_ADDRESS) as Address;
+  }
+  return (process.env.NEXT_PUBLIC_ARC_TESTNET_ESCROW_ADDRESS ||
+    DEFAULT_ARC_ESCROW_ADDRESS) as Address;
+}
+
+export function getArcUsdcAddress(chainId: number): Address {
+  if (chainId === 31337) {
+    return (process.env.NEXT_PUBLIC_ARC_LOCAL_USDC_ADDRESS ||
+      DEFAULT_ARC_USDC_ADDRESS) as Address;
+  }
+  return (process.env.NEXT_PUBLIC_ARC_TESTNET_USDC_ADDRESS ||
+    DEFAULT_ARC_USDC_ADDRESS) as Address;
+}
+
 export const arcTestnetChain: Chain = defineChain({
   id: 5042002,
   name: "Arc Testnet",
@@ -115,8 +133,8 @@ export class EvmJobService implements JobService {
     getWallet: () => EvmWalletSigner | null;
   }) {
     this.chain = options.chain;
-    this.escrowAddress = options.escrowAddress ?? DEFAULT_ARC_ESCROW_ADDRESS;
-    this.usdcAddress = options.usdcAddress ?? DEFAULT_ARC_USDC_ADDRESS;
+    this.escrowAddress = options.escrowAddress ?? getArcEscrowAddress(options.chain.id);
+    this.usdcAddress = options.usdcAddress ?? getArcUsdcAddress(options.chain.id);
     this.getWallet = options.getWallet;
   }
 
@@ -129,8 +147,12 @@ export class EvmJobService implements JobService {
 
   private requireDeployedContract(): Address {
     if (this.escrowAddress === "0x0000000000000000000000000000000000000000") {
+      const envHint =
+        this.chain.id === 31337
+          ? "NEXT_PUBLIC_ARC_LOCAL_ESCROW_ADDRESS"
+          : "NEXT_PUBLIC_ARC_TESTNET_ESCROW_ADDRESS";
       throw new Error(
-        `NEXT_PUBLIC_ARC_ESCROW_ADDRESS is not configured for ${this.chain.name}. Set it in web/.env.local.`
+        `${envHint} (or NEXT_PUBLIC_ARC_ESCROW_ADDRESS) is not configured for ${this.chain.name}. Set it in web/.env.local.`
       );
     }
     return this.escrowAddress;

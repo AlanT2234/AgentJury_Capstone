@@ -7,6 +7,8 @@ import { computeBundleSha256 } from "../evidenceStore";
 import { buildRedactedJuryPrompt, parseVerdictJson } from "../liveJurors";
 import { resolveEffectiveRole } from "../walletRole";
 import { computeEvmVoteCommitment, deriveEvmDeterministicSalt } from "../evmServer";
+import { getDefaultSolanaUsdcMint } from "../../services/solana/SolanaJobService";
+import { getArcEscrowAddress, getArcUsdcAddress } from "../../services/evm/EvmJobService";
 
 describe("Solana codec, deterministic salt/commitments, and evidence hydration", () => {
   it("computes deterministic 32-byte vote commitments and salts", () => {
@@ -179,5 +181,36 @@ describe("Solana codec, deterministic salt/commitments, and evidence hydration",
       salt: evmSalt,
     });
     expect(evmCommit).toMatch(/^0x[0-9a-f]{64}$/);
+  });
+
+  it("resolves per-cluster Solana USDC mint and Arc EVM contract overrides", () => {
+    const prevDevMint = process.env.NEXT_PUBLIC_SOLANA_DEVNET_USDC_MINT;
+    const prevTestMint = process.env.NEXT_PUBLIC_SOLANA_TESTNET_USDC_MINT;
+    const prevLocalEscrow = process.env.NEXT_PUBLIC_ARC_LOCAL_ESCROW_ADDRESS;
+    const prevTestEscrow = process.env.NEXT_PUBLIC_ARC_TESTNET_ESCROW_ADDRESS;
+
+    process.env.NEXT_PUBLIC_SOLANA_DEVNET_USDC_MINT =
+      "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+    process.env.NEXT_PUBLIC_SOLANA_TESTNET_USDC_MINT =
+      "E1vjcpeGWvWh2TGT7VG2bzh5eLEFiiTK3MsZNaXPnPKD";
+    process.env.NEXT_PUBLIC_ARC_LOCAL_ESCROW_ADDRESS =
+      "0x1111111111111111111111111111111111111111";
+    process.env.NEXT_PUBLIC_ARC_TESTNET_ESCROW_ADDRESS =
+      "0x2222222222222222222222222222222222222222";
+
+    expect(getDefaultSolanaUsdcMint("solana-devnet")).toBe(
+      "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+    );
+    expect(getDefaultSolanaUsdcMint("solana-testnet")).toBe(
+      "E1vjcpeGWvWh2TGT7VG2bzh5eLEFiiTK3MsZNaXPnPKD"
+    );
+    expect(getArcEscrowAddress(31337)).toBe("0x1111111111111111111111111111111111111111");
+    expect(getArcEscrowAddress(5042002)).toBe("0x2222222222222222222222222222222222222222");
+    expect(getArcUsdcAddress(5042002)).toBe("0x3600000000000000000000000000000000000000");
+
+    process.env.NEXT_PUBLIC_SOLANA_DEVNET_USDC_MINT = prevDevMint;
+    process.env.NEXT_PUBLIC_SOLANA_TESTNET_USDC_MINT = prevTestMint;
+    process.env.NEXT_PUBLIC_ARC_LOCAL_ESCROW_ADDRESS = prevLocalEscrow;
+    process.env.NEXT_PUBLIC_ARC_TESTNET_ESCROW_ADDRESS = prevTestEscrow;
   });
 });

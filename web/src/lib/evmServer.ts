@@ -12,7 +12,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import {
   arcLocalChain,
   arcTestnetChain,
-  DEFAULT_ARC_ESCROW_ADDRESS,
+  getArcEscrowAddress,
 } from "@/services/evm/EvmJobService";
 import type { Outcome } from "@/services/types";
 
@@ -74,9 +74,9 @@ export function deriveEvmDeterministicSalt(privKey: Hex, jobId: bigint, round: n
 export function getEvmClusterClients(cluster: string) {
   const isLocal = cluster === "arc-local";
   const chain = isLocal ? arcLocalChain : arcTestnetChain;
-  const escrowAddress = DEFAULT_ARC_ESCROW_ADDRESS;
+  const escrowAddress = getArcEscrowAddress(chain.id);
   if (escrowAddress === "0x0000000000000000000000000000000000000000") {
-    throw new Error("NEXT_PUBLIC_ARC_ESCROW_ADDRESS is not configured.");
+    throw new Error(`Arc JuryEscrow address is not configured for ${cluster}.`);
   }
 
   let keys: Hex[] | null = null;

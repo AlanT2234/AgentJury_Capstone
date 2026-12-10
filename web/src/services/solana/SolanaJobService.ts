@@ -39,6 +39,19 @@ export const DEFAULT_SOLANA_PROGRAM_ID =
 export const DEFAULT_SOLANA_USDC_MINT =
   process.env.NEXT_PUBLIC_SOLANA_USDC_MINT || "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
 
+export function getDefaultSolanaUsdcMint(clusterTag?: string): string {
+  if (clusterTag === "solana-localnet") {
+    return process.env.NEXT_PUBLIC_SOLANA_LOCALNET_USDC_MINT || DEFAULT_SOLANA_USDC_MINT;
+  }
+  if (clusterTag === "solana-testnet") {
+    return process.env.NEXT_PUBLIC_SOLANA_TESTNET_USDC_MINT || DEFAULT_SOLANA_USDC_MINT;
+  }
+  if (clusterTag === "solana-devnet") {
+    return process.env.NEXT_PUBLIC_SOLANA_DEVNET_USDC_MINT || DEFAULT_SOLANA_USDC_MINT;
+  }
+  return DEFAULT_SOLANA_USDC_MINT;
+}
+
 const CONFIG_SEED = new TextEncoder().encode("config");
 const JOB_SEED = new TextEncoder().encode("job");
 const VAULT_SEED = new TextEncoder().encode("vault");
@@ -120,7 +133,7 @@ export class SolanaJobService implements JobService {
     this.connection = new Connection(options.rpcUrl, "confirmed");
     this.clusterTag = options.clusterTag || "solana";
     this.programId = new PublicKey(options.programId || DEFAULT_SOLANA_PROGRAM_ID);
-    this.usdcMint = new PublicKey(options.usdcMint || DEFAULT_SOLANA_USDC_MINT);
+    this.usdcMint = new PublicKey(options.usdcMint || getDefaultSolanaUsdcMint(options.clusterTag));
     this.walletProvider = options.getWallet;
   }
 
@@ -683,6 +696,69 @@ export class SolanaJobService implements JobService {
         void this.connection.removeAccountChangeListener(subId).catch(() => {});
       }
     };
+  }
+
+  async readConfigDetails(): Promise<{
+    configPda: string;
+    owner: string;
+    usdcMint: string;
+    arbiter: string;
+    jurors: string[];
+    nextJobId: bigint;
+  } | null> {
+    const cfgPda = this.getConfigPda();
+    const info = await this.connection.getAccountInfo(cfgPda);
+    if (!info || info.data.length < 272) return null;
+    const data = info.data;
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    // 8 disc + 32 owner + 32 usdc_mint + 32 arbiter + 160 jurors (5*32) + 8 next_job_id
+    const owner = new PublicKey(data.slice(8, 40)).toBase58();
+    const usdcMint = new PublicKey(data.slice(40, 72)).toBase58();
+    const arbiter = new PublicKey(data.slice(72, 104)).toBase58();
+    const jurors = Array.from({ length: 5 }, (_, i) =>
+      new PublicKey(data.slice(104 + i * 32, 104 + (i + 1) * 32)).toBase58()
+    );
+    const nextJobId = view.getBigUint64(264, true);
+    return { configPda: cfgPda.toBase58(), owner, usdcMint, arbiter, jurors, nextJobId };
+  }
+
+  async updateConfig(params: {
+    arbiter?: string;
+    jurors?: string[];
+  }): Promise<string> {
+    const wallet = this.requireWallet();
+    const disc = await anchorIxDiscriminator("update_config");
+    const arbiterBytes = params.arbiter?.trim()
+      ? concatUint8([new Uint8Array([1]), new PublicKey(params.arbiter.trim()).toBytes()])
+      : new Uint8Array([0]);
+
+    let jurorsBytes: Uint8Array;
+    if (params.jurors && params.jurors.length > 0) {
+      if (params.jurors.length !== 5) {
+        throw new Error("Solana updateConfig requires exactly 5 juror addresses.");
+      }
+      jurorsBytes = concatUint8([
+        new Uint8Array([1]),
+        ...params.jurors.map((pk) => new PublicKey(pk.trim()).toBytes()),
+      ]);
+    } else {
+      jurorsBytes = new Uint8Array([0]);
+    }
+
+    const windowsBytes = new Uint8Array([0]); // Option<[i64; 4]>::None
+    const data = concatUint8([disc, arbiterBytes, jurorsBytes, windowsBytes]);
+
+    const ix = new TransactionInstruction({
+      programId: this.programId,
+      keys: [
+        { pubkey: wallet.publicKey, isSigner: true, isWritable: false },
+        { pubkey: this.getConfigPda(), isSigner: false, isWritable: true },
+      ],
+      data: Buffer.from(data),
+    });
+    const sig = await wallet.sendTransaction(new Transaction().add(ix), this.connection);
+    await this.connection.confirmTransaction(sig, "confirmed");
+    return sig;
   }
 
   async resetDemoData(): Promise<void> {

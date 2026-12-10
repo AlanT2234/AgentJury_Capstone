@@ -2,8 +2,9 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { Gavel, Scale, Sparkles } from "lucide-react";
-import { jobService } from "@/services";
+import { Gavel, Scale, Settings, Sparkles } from "lucide-react";
+import { useWallet } from "@solana/wallet-adapter-react";
+import { getActiveSolanaService, jobService } from "@/services";
 import type { Job, Outcome } from "@/services/types";
 import { formatUsdc } from "@/lib/format";
 import { useDemoStore } from "@/store/useDemoStore";
@@ -12,6 +13,8 @@ import { JurorCard } from "@/components/jobs/JurorCard";
 import { CardSkeleton } from "@/components/ui/Skeleton";
 
 export default function ArbiterConsolePage() {
+  const chainMode = useDemoStore((s) => s.chainMode);
+  const { publicKey } = useWallet();
   const jobs = useDemoStore((s) => s.jobs);
   const jobsLoading = useDemoStore((s) => s.jobsLoading);
   const loadJobs = useDemoStore((s) => s.loadJobs);
@@ -21,12 +24,93 @@ export default function ArbiterConsolePage() {
 
   const [rationales, setRationales] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [solConfig, setSolConfig] = useState<{
+    configPda: string;
+    owner: string;
+    usdcMint: string;
+    arbiter: string;
+    jurors: string[];
+    nextJobId: bigint;
+  } | null>(null);
+  const [arbiterInput, setArbiterInput] = useState("");
+  const [jurorsInput, setJurorsInput] = useState("");
+  const [configBusy, setConfigBusy] = useState(false);
+
+  const isSolanaMode =
+    chainMode === "solana-devnet" ||
+    chainMode === "solana-testnet" ||
+    chainMode === "solana-localnet";
 
   useEffect(() => {
     if (jobs.length === 0) {
       void loadJobs();
     }
   }, [jobs.length, loadJobs]);
+
+  useEffect(() => {
+    if (!isSolanaMode) {
+      setSolConfig(null);
+      return;
+    }
+    let cancelled = false;
+    const svc = getActiveSolanaService();
+    if (!svc) return;
+    void svc
+      .readConfigDetails()
+      .then((cfg) => {
+        if (cancelled) return;
+        setSolConfig(cfg);
+        if (cfg) {
+          setArbiterInput(cfg.arbiter);
+          setJurorsInput(cfg.jurors.join("\n"));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSolConfig(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSolanaMode, chainMode]);
+
+  const handleUpdateSolanaConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const svc = getActiveSolanaService();
+    if (!svc || !solConfig) return;
+    setConfigBusy(true);
+    try {
+      const parsedJurors = jurorsInput
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parsedJurors.length !== 5) {
+        throw new Error("Provide exactly 5 juror Solana addresses (one per line or comma-separated).");
+      }
+      const sig = await svc.updateConfig({
+        arbiter: arbiterInput.trim(),
+        jurors: parsedJurors,
+      });
+      const fresh = await svc.readConfigDetails();
+      if (fresh) {
+        setSolConfig(fresh);
+        setArbiterInput(fresh.arbiter);
+        setJurorsInput(fresh.jurors.join("\n"));
+      }
+      addToast({
+        kind: "success",
+        title: "Solana EscrowConfig updated",
+        message: `Tx ${sig.slice(0, 12)}… confirmed.`,
+      });
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: "Could not update EscrowConfig",
+        message: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setConfigBusy(false);
+    }
+  };
 
   const awaitingArbiter = jobs.filter(
     (j) => j.lane === "B_SUBJECTIVE" && j.status === "Revealing" && j.round === 3
@@ -354,6 +438,95 @@ export default function ArbiterConsolePage() {
               </article>
             );
           })}
+        </section>
+      )}
+      {/* Solana Owner Governance (update_config) */}
+      {isSolanaMode && (
+        <section aria-labelledby="solana-config-heading" className="space-y-4">
+          <div className="flex items-center gap-2">
+            <Settings className="h-5 w-5 text-amber" aria-hidden="true" />
+            <h2 id="solana-config-heading" className="font-heading text-xl font-bold text-white">
+              Solana EscrowConfig Governance
+            </h2>
+          </div>
+
+          {!solConfig ? (
+            <div className="rounded-xl border border-slate-200 bg-paper p-5 text-xs text-slate-700">
+              EscrowConfig PDA is not initialized on this Solana cluster yet. Deploy `solana.so`
+              and run `solana/scripts/init_escrow.mjs` first.
+            </div>
+          ) : (
+            <form
+              onSubmit={(e) => void handleUpdateSolanaConfig(e)}
+              className="space-y-4 rounded-xl border border-slate-200 bg-paper p-6 text-ink"
+            >
+              <div className="grid gap-3 text-xs sm:grid-cols-2">
+                <div>
+                  <span className="font-semibold text-slate-600">Config PDA:</span>{" "}
+                  <code className="font-mono text-ink">{solConfig.configPda}</code>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-600">Owner:</span>{" "}
+                  <code className="font-mono text-ink">{solConfig.owner}</code>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-600">Active USDC Mint:</span>{" "}
+                  <code className="font-mono text-ink">{solConfig.usdcMint}</code>
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-600">Next Job ID:</span>{" "}
+                  <code className="font-mono text-ink">{solConfig.nextJobId.toString()}</code>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="sol-arbiter-input"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Arbiter Pubkey
+                </label>
+                <input
+                  id="sol-arbiter-input"
+                  type="text"
+                  value={arbiterInput}
+                  onChange={(e) => setArbiterInput(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-ink"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="sol-jurors-input"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  5 Juror Pubkeys (one per line)
+                </label>
+                <textarea
+                  id="sol-jurors-input"
+                  rows={5}
+                  value={jurorsInput}
+                  onChange={(e) => setJurorsInput(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-ink"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-slate-600">
+                  {publicKey?.toBase58() === solConfig.owner
+                    ? "Connected wallet matches config owner — ready to sign update_config."
+                    : `Owner signature required (${solConfig.owner.slice(0, 8)}…${solConfig.owner.slice(-6)}).`}
+                </p>
+                <button
+                  type="submit"
+                  disabled={configBusy || publicKey?.toBase58() !== solConfig.owner}
+                  className="rounded-xl bg-navy px-4 py-2 text-xs font-semibold text-white hover:bg-navy/90 disabled:opacity-50"
+                >
+                  {configBusy ? "Updating…" : "Update EscrowConfig"}
+                </button>
+              </div>
+            </form>
+          )}
         </section>
       )}
     </div>

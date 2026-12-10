@@ -37,6 +37,14 @@ const arcLocalService = new EvmJobService({
   getWallet: getEvmWalletSigner,
 });
 
+export function getActiveSolanaService(): SolanaJobService | null {
+  const mode = getChainMode();
+  if (mode === "solana-devnet") return solanaDevnetService;
+  if (mode === "solana-testnet") return solanaTestnetService;
+  if (mode === "solana-localnet") return solanaLocalnetService;
+  return null;
+}
+
 function getActiveService(): JobService {
   const mode = getChainMode();
   if (mode === "solana-devnet") return solanaDevnetService;
